@@ -14,181 +14,193 @@ class DopplerProcessor:
         self.PRI = 60e-6
         self.num_chirps = 64
         self.input_dir = 'output/pulse_compressed'
+        self.output_dir = 'output/velocity_processing'
+
+        if not os.path.exists(self.output_dir):
+            os.makedirs(self.output_dir)
 
         # 自动获取快时间长度 L
-        temp = np.load(os.path.join(self.input_dir, 'pulse_000.npy'))
-        self.L = temp.shape[2]
-        self.M_total = temp.shape[0] * temp.shape[1]  # 4096
+        try:
+            temp = np.load(os.path.join(self.input_dir, 'pulse_000.npy'))
+            self.L = temp.shape[2]
+            self.M_total = temp.shape[0] * temp.shape[1]  # 4096
+        except FileNotFoundError:
+            raise FileNotFoundError("未找到脉冲压缩数据，请先运行上一频段的代码。")
 
-        # 上一步检测到的距离索引 (模拟从上一流程获取，或重新检测)
-        # 这里为了演示，我们使用上一轮检测出的近似索引
-        # 对应 500m, 700m, 1000m
-        # Index = Range * 2 * Fs / c
-        # 500m -> 2000, 700m -> 2800, 1000m -> 4000
+        # 预设的检测距离索引 (通常来自CFAR检测结果)
+        # 500m -> idx 2000, 700m -> idx 2800, 1000m -> idx 4000
         self.target_indices = [2000, 2800, 4000]
 
-    def generate_single_channel_rd_map(self):
+    def generate_integrated_rd_map(self):
         """
-        方法 A: 生成单通道 RD 图 (用于全局可视化)
-        只取第0个接收阵元和第0个发射波形，快速生成态势图
+        生成全通道积累 RD 图 (解决亮线问题)
+        策略: 选取 8x8=64 个通道进行非相干积累
         """
-        print("正在生成全局 RD 图 (基于首个虚拟通道)...")
+        print("正在生成多通道积累 RD 图 (抑制互相关噪声)...")
 
-        # 容器: [快时间 L, 慢时间 P]
-        slow_time_matrix = np.zeros((self.L, self.num_chirps), dtype=np.complex64)
+        # 选取前 8 个接收阵元 和 前 8 个虚拟发射通道
+        n_rx_select = 8
+        n_tx_select = 8
 
-        # 逐脉冲读取
+        # 容器: [Rx, Tx, L, P]
+        # 内存占用估算: 8*8*24000*64 * 8bytes ≈ 750MB (安全)
+        data_subset = np.zeros((n_rx_select, n_tx_select, self.L, self.num_chirps), dtype=np.complex64)
+
+        print("  1. 加载并抽取数据...")
         for p in range(self.num_chirps):
             file_path = os.path.join(self.input_dir, f'pulse_{p:03d}.npy')
-            data = np.load(file_path)  # (Nr, M, L)
+            # 加载整个脉冲数据: (Nr=64, M=64, L)
+            # 注意: 这一步会有短暂的大内存开销，读取后只保留切片
+            full_pulse = np.load(file_path)
 
-            # 只取第一个物理通道(0) 和 第一个虚拟发射通道(0)
-            # data[0, 0, :]
-            slow_time_matrix[:, p] = data[0, 0, :]
+            # 切片: 只取前8x8个通道
+            data_subset[:, :, :, p] = full_pulse[0:n_rx_select, 0:n_tx_select, :]
 
-        # 慢时间维 FFT (Doppler FFT)
-        # 加上汉宁窗抑制旁瓣
+            if (p + 1) % 10 == 0:
+                print(f"     已加载脉冲: {p + 1}/{self.num_chirps}")
+
+        print("  2. 执行 FFT 与非相干积累...")
+        # 容器: 累加后的 RD 图 (功率)
+        rd_accum = np.zeros((self.L, self.num_chirps))
         window = np.hanning(self.num_chirps)
-        rd_complex = scipy.fft.fftshift(
-            scipy.fft.fft(slow_time_matrix * window[np.newaxis, :], axis=1),
-            axes=1
-        )
 
-        # 取模值转 dB
-        rd_map_db = 20 * np.log10(np.abs(rd_complex) + 1e-15)
-        rd_map_db -= np.max(rd_map_db)  # 归一化
+        # 遍历选中的 64 个通道
+        for i in range(n_rx_select):
+            for j in range(n_tx_select):
+                # 提取慢时间信号: (L, P)
+                sig = data_subset[i, j, :, :]
+
+                # 加窗并 FFT (axis=1 是慢时间维)
+                # fftshift 将 0Hz 移到中心
+                rd_complex = scipy.fft.fftshift(
+                    scipy.fft.fft(sig * window[np.newaxis, :], axis=1),
+                    axes=1
+                )
+
+                # 计算功率并累加: Sum(|RD|^2)
+                rd_accum += np.abs(rd_complex) ** 2
+
+        # 3. 转对数刻度 (dB)
+        print("  3. 归一化与制图...")
+        rd_map_db = 10 * np.log10(rd_accum + 1e-15)
+        rd_map_db -= np.max(rd_map_db)  # 归一化到 0dB
 
         return rd_map_db
 
     def precise_velocity_estimation(self):
         """
-        方法 B: 目标导向的精确测速
-        针对检测到的距离点，提取所有4096个通道的数据进行积累测速
+        目标点精确测速
+        策略: 针对检测到的距离门，提取所有 4096 个通道的数据进行 FFT
         """
-        print("正在对目标距离点进行全通道精确测速...")
+        print("\n正在对目标距离点进行全通道 (4096通道) 精确测速...")
 
         results = []
 
-        # 1. 准备数据容器: [目标数, 4096通道, 64脉冲]
-        # 为了节省IO，我们需要遍历文件一次，填入所有目标的慢时间数据
+        # 容器: [目标数, 4096通道, 64脉冲]
         targets_slow_time = np.zeros((len(self.target_indices), self.M_total, self.num_chirps), dtype=np.complex64)
 
+        # 1. 遍历文件提取特定距离点的数据
         for p in range(self.num_chirps):
             file_path = os.path.join(self.input_dir, f'pulse_{p:03d}.npy')
             data = np.load(file_path)  # (64, 64, L)
-
-            # Flatten 空间维度 (64,64) -> (4096)
             data_flat = data.reshape(self.M_total, self.L)
 
             for i, idx in enumerate(self.target_indices):
-                # 容错: 在峰值附近取3点平均或直接取峰值
-                # 这里直接取峰值点
                 targets_slow_time[i, :, p] = data_flat[:, idx]
 
-            if (p + 1) % 10 == 0: print(f"  读取进度: {p + 1}/{self.num_chirps}")
+            if (p + 1) % 20 == 0: print(f"  精确测速数据读取: {p + 1}/{self.num_chirps}")
 
-        # 2. 对每个目标进行处理
+        # 2. 对每个目标做全通道处理
+        freqs = scipy.fft.fftshift(scipy.fft.fftfreq(self.num_chirps, self.PRI))
+
         for i, idx in enumerate(self.target_indices):
-            # 获取该目标的慢时间数据: (4096, 64)
-            signal_block = targets_slow_time[i]
+            # 获取数据: (4096, 64)
+            sig_block = targets_slow_time[i]
 
             # FFT
-            fft_data = scipy.fft.fftshift(scipy.fft.fft(signal_block, axis=1), axes=1)
+            fft_data = scipy.fft.fftshift(scipy.fft.fft(sig_block, axis=1), axes=1)
 
-            # 非相干积累: 对4096个通道的功率谱求和
-            # Sum(|FFT|^2) across channels -> (64,)
+            # 4096通道非相干积累
             doppler_profile = np.sum(np.abs(fft_data) ** 2, axis=0)
 
             # 找峰值
-            peak_doppler_idx = np.argmax(doppler_profile)
-
-            # 换算速度
-            # 频率轴
-            freqs = scipy.fft.fftshift(scipy.fft.fftfreq(self.num_chirps, self.PRI))
-            fd = freqs[peak_doppler_idx]
-
-            # v = fd * lambda / 2
+            peak_idx = np.argmax(doppler_profile)
+            fd = freqs[peak_idx]
             v_est = fd * self.lambda_ / 2
 
             # 换算距离
             r_est = idx * self.c / (2 * self.Fs)
 
             results.append({
-                'range_idx': idx,
                 'range': r_est,
-                'velocity': v_est,
-                'doppler_profile': doppler_profile  # 用于画图
+                'velocity': v_est
             })
+            print(f"  目标 @ {r_est:.1f}m -> 估计速度: {v_est:.2f} m/s")
 
         return results
 
-    def visualize_rd_association(self, rd_map, precise_results):
+    def visualize(self, rd_map, precise_results):
         """
-        绘制 RD 图并标注精确测量结果
+        绘制最终结果
         """
-        # 坐标轴生成
+        # 坐标轴
         range_axis = np.arange(self.L) * self.c / (2 * self.Fs)
         vel_axis = scipy.fft.fftshift(scipy.fft.fftfreq(self.num_chirps, self.PRI)) * self.lambda_ / 2
 
         plt.figure(figsize=(12, 8))
 
-        # 1. 绘制 RD Map (imshow)
-        # 注意: extent 参数 [xmin, xmax, ymin, ymax]
-        # X轴: 速度, Y轴: 距离 (通常雷达图习惯) 或反之
-        # 这里我们设 X=距离, Y=速度
-        plt.imshow(rd_map, aspect='auto', interpolation='nearest',
+        # 绘制 RD 图 (使用 extent 设定物理坐标)
+        # 注意: imshow 的原点默认在左上，我们需要 origin='lower'
+        # aspect='auto' 自动调整长宽比
+        plt.imshow(rd_map.T, aspect='auto', interpolation='nearest',
                    extent=[range_axis[0], range_axis[-1], vel_axis[0], vel_axis[-1]],
-                   origin='lower', cmap='jet', vmin=-50, vmax=0)
+                   origin='lower', cmap='jet', vmin=-35, vmax=0)
 
-        plt.colorbar(label='Normalized Power (dB)')
+        cbar = plt.colorbar()
+        cbar.set_label('Normalized Power (dB)')
 
-        # 2. 标注精确测量点
-        print("\n=== 距离-速度 关联结果 ===")
-        print(f"{'距离 (m)':<15} {'速度 (m/s)':<15} {'关联状态'}")
-        print("-" * 45)
-
+        # 标注精确测量点
         for res in precise_results:
             r = res['range']
             v = res['velocity']
-            print(f"{r:<15.2f} {v:<15.2f} Associated")
+            plt.scatter(r, v, s=80, facecolors='none', edgecolors='white', linewidth=2, label='Estimated')
+            plt.text(r, v + 2, f"{v:.1f}m/s", color='white', fontweight='bold', ha='center')
 
-            # 在图上打点
-            plt.scatter(r, v, color='white', s=100, edgecolors='black', marker='o', label='Detected Target')
-            plt.text(r, v + 2, f"V={v:.1f}m/s", color='white', fontweight='bold', ha='center')
-
-        # 设置显示范围
-        plt.xlim(0, 1500)
-        plt.ylim(-40, 40)  # 速度范围
-
-        plt.xlabel('Range (m)')
-        plt.ylabel('Velocity (m/s)')
-        plt.title('Range-Doppler Map (Association Visualization)')
-
-        # 添加理论真值线 (参考)
+        # 标注真值 (Ground Truth)
         truths = [(500, 10), (700, 30), (1000, 20)]
         for (tr, tv) in truths:
             plt.scatter(tr, tv, color='red', marker='x', s=100, label='Ground Truth')
+
+        plt.xlabel('Range (m)')
+        plt.ylabel('Velocity (m/s)')
+        plt.title('Integrated Range-Doppler Map (64-Channel Accumulation)')
+        plt.xlim(0, 1500)
+        plt.ylim(-40, 40)
 
         # 去重图例
         handles, labels = plt.gca().get_legend_handles_labels()
         by_label = dict(zip(labels, handles))
         plt.legend(by_label.values(), by_label.keys(), loc='upper right')
 
-        plt.grid(True, alpha=0.3, color='white')
-        plt.savefig('output/rd_map_association.png')
-        print(f"\nRD图已保存至: output/rd_map_association.png")
+        plt.grid(True, alpha=0.3, color='white', linestyle='--')
+
+        save_path = os.path.join(self.output_dir, 'rd_map_final.png')
+        plt.savefig(save_path)
+        print(f"\n图表已保存至: {save_path}")
 
 
 if __name__ == "__main__":
-    dp = DopplerProcessor()
+    try:
+        processor = DopplerProcessor()
 
-    # 1. 生成可视化的 RD Map (基于单通道)
-    rd_map_matrix = dp.generate_single_channel_rd_map()
-    # 转置一下以适配 imshow (行是速度, 列是距离) -> (P, L)
-    rd_map_viz = rd_map_matrix.T
+        # 1. 生成高质量 RD 图
+        rd_map = processor.generate_integrated_rd_map()
 
-    # 2. 计算精确速度 (基于全4096通道积累)
-    measurements = dp.precise_velocity_estimation()
+        # 2. 计算精确速度
+        measurements = processor.precise_velocity_estimation()
 
-    # 3. 画图关联
-    dp.visualize_rd_association(rd_map_viz, measurements)
+        # 3. 可视化
+        processor.visualize(rd_map, measurements)
+
+    except Exception as e:
+        print(f"发生错误: {e}")
